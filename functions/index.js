@@ -508,15 +508,29 @@ async function sendViaEmailJs(toEmail, subject, body, privateKey) {
   }
 }
 
+// reportEmailTo is hand-edited in the Firebase console, so take it in whatever
+// shape it arrives: one comma-separated string, a list, or a set of children.
+// Everything gets flattened to text and scanned for addresses, which means a
+// stray quote, index prefix or trailing comma can't break the send.
+const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+
+function extractEmails(val) {
+  if (val === null || val === undefined) return [];
+  let text;
+  if (typeof val === "string") text = val;
+  else if (Array.isArray(val)) text = val.join(" ");
+  else if (typeof val === "object") text = JSON.stringify(val);
+  else text = String(val);
+  const found = text.match(EMAIL_RE) || [];
+  return [...new Set(found.map((e) => e.toLowerCase()))];
+}
+
 async function recipientsForSite(siteKey) {
   const snap = await db.ref(`refrigeration/sites/${siteKey}/reportEmailTo`).get();
   if (snap.exists()) {
-    const val = snap.val();
-    const list = Array.isArray(val) ? val : Object.values(val);
-    const emails = list
-      .map((x) => (typeof x === "string" ? x : x && x.email))
-      .filter((e) => e && String(e).includes("@"));
+    const emails = extractEmails(snap.val());
     if (emails.length) return emails;
+    console.warn(`[${siteKey}] reportEmailTo is set but holds no valid address — using the default list.`);
   }
   return DEFAULT_REPORT_EMAILS[siteKey] || [];
 }
