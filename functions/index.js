@@ -110,7 +110,7 @@ async function generateReportForSite(siteKey, tz) {
     return;
   }
 
-  const snap = buildSnapshotForDate(units, todayKey, tz);
+  const snap = buildFullSnapshot(units, todayKey, tz);
 
   const report = {
     id: uid(),
@@ -118,12 +118,18 @@ async function generateReportForSite(siteKey, tz) {
     submittedBy: "System (Cloud Function, 11:59 PM)",
     submittedAt: new Date().toISOString(),
     auto: true,
-    totalUnits: units.length,
+    totalUnits: snap.totalInService,
+    openCount: snap.openCount,
+    closedCount: snap.closedCount,
     compliantCount: snap.compliant,
     flaggedCount: snap.flagged.length,
     notCheckedCount: snap.notChecked.length,
+    checkedUnits: snap.checkedUnits,
     flaggedUnits: snap.flagged,
     notCheckedUnits: snap.notChecked,
+    closedUnits: snap.closedUnits,
+    stats7: buildPeriodStats(units, todayKey, 7, tz),
+    stats30: buildPeriodStats(units, todayKey, 30, tz),
   };
 
   await reportsRef.child(report.id).set(report);
@@ -275,6 +281,340 @@ exports.sendQueuedAlertSms = onScheduleAlerts(
         console.error(`Sweep failed for ${siteKey}:`, err);
       }
     }
+  }
+);
+
+// ============================================================================
+// 5:00 AM daily report email
+// ============================================================================
+// Emails yesterday's report to the F&B Director and GM first thing in the
+// morning. The email carries the numbers and the lists inline, plus a deep link
+// that opens that exact report in the app — where the PDF download button lives.
+// (EmailJS can't attach a file, so the PDF stays one tap away rather than
+// riding along. Attaching it would mean standing up a separate mail vendor.)
+//
+// Recipients come from refrigeration/sites/{site}/reportEmailTo when set, so
+// the list can change without a redeploy. DEFAULT_REPORT_EMAILS is the fallback.
+//
+// REQUIRES: the EMAILJS_PRIVATE_KEY secret, and "Allow EmailJS API for
+// non-browser applications" switched on in the EmailJS account (Account → Security).
+
+const EMAILJS_PRIVATE_KEY = defineSecret("EMAILJS_PRIVATE_KEY");
+const EMAILJS_PUBLIC_KEY = "SJmpLfL-sFiy6y2Nb";
+const EMAILJS_SERVICE_ID = "service_v0j6rog";
+const EMAILJS_TEMPLATE_ID = "template_o7hjtda";
+const APP_URL = "https://refrigeration.lancelotbiz.com/";
+
+const DEFAULT_REPORT_EMAILS = {
+  parf: ["daniel@parenfaire.com", "scott@parenfaire.com"],
+};
+
+const SITE_NAMES = {
+  parf: "Pennsylvania Renaissance Faire",
+  srf: "Scarborough Renaissance Festival",
+  krf: "King Richard's Faire",
+  garf: "Georgia Renaissance Festival",
+  test: "Sandbox",
+};
+
+function isOff(u) {
+  return u.runtime === "off";
+}
+
+// The previous calendar day in the site's own timezone.
+function yesterdayKeyInTz(tz) {
+  const d = new Date();
+  d.setDate(d.getDate() - 1);
+  return localDateKeyInTz(d, tz);
+}
+
+// Full picture for one day: who got temped, what was out of range, what nobody
+// touched, and what's switched off. Mirrors buildReportSnapshotForDate() in the app.
+function buildFullSnapshot(units, dateKey, tz) {
+  const flagged = [];
+  const notChecked = [];
+  const checkedUnits = [];
+  const inService = units.filter((u) => !isOff(u));
+  const closedUnits = units.filter(isOff).map((u) => {
+    const last = (u.history || []).slice().sort((a, b) => new Date(a.at) - new Date(b.at)).slice(-1)[0];
+    return { name: u.name, location: u.location || "", note: (last && last.notes) || "" };
+  });
+
+  inService.forEach((u) => {
+    const checksThatDay = (u.history || []).filter((h) => {
+      if (h.entryType && h.entryType !== "check") return false;
+      return localDateKeyInTz(new Date(h.at), tz) === dateKey;
+    });
+    if (checksThatDay.length === 0) {
+      if (!isMarkedOffForDate(u, dateKey, tz)) {
+        notChecked.push({
+          name: u.name,
+          location: u.location || "",
+          assignedTo: u.assignedUserNames && u.assignedUserNames.length ? u.assignedUserNames.join(", ") : "Unassigned",
+        });
+      }
+      return;
+    }
+    const last = checksThatDay.slice().sort((a, b) => new Date(a.at) - new Date(b.at)).slice(-1)[0];
+    const bad = last.fans === false || last.compressor === false || last.temp < u.tmin || last.temp > u.tmax;
+    checkedUnits.push({
+      name: u.name,
+      location: u.location || "",
+      tempText: last.temp === null || last.temp === undefined ? "—" : `${last.temp}°F`,
+      target: `${u.tmin}-${u.tmax}°F`,
+      by: last.by || "",
+      checks: checksThatDay.length,
+      inRange: !bad,
+    });
+    if (bad) {
+      const reasons = [];
+      if (last.fans === false) reasons.push("fans down");
+      if (last.compressor === false) reasons.push("compressor down");
+      if (last.temp < u.tmin || last.temp > u.tmax) reasons.push(`${last.temp}°F (target ${u.tmin}-${u.tmax}°F)`);
+      flagged.push({ name: u.name, location: u.location || "", reasons: reasons.join(", ") || "flagged" });
+    }
+  });
+
+  return {
+    flagged,
+    notChecked,
+    checkedUnits,
+    closedUnits,
+    compliant: inService.length - flagged.length - notChecked.length,
+    openCount: inService.length,
+    closedCount: closedUnits.length,
+    totalInService: inService.length,
+  };
+}
+
+// Rolling window in unit-days, so 7-day and 30-day are comparable. Days before a
+// unit's first activity, and days it was marked off, don't count against it.
+function buildPeriodStats(units, endDateKey, days, tz) {
+  const end = new Date(endDateKey + "T12:00:00Z");
+  const dayKeys = [];
+  for (let i = 0; i < days; i++) {
+    const d = new Date(end);
+    d.setDate(d.getDate() - i);
+    dayKeys.push(localDateKeyInTz(d, tz));
+  }
+  const keySet = new Set(dayKeys);
+  let expected = 0;
+  let checked = 0;
+  let outOfRange = 0;
+
+  units.filter((u) => !isOff(u)).forEach((u) => {
+    const hist = u.history || [];
+    const times = hist.map((h) => h.at).filter(Boolean).sort();
+    if (!times.length) return;
+    const firstSeen = localDateKeyInTz(new Date(times[0]), tz);
+    const checkedDays = {};
+    const offDays = new Set();
+    hist.forEach((h) => {
+      const k = localDateKeyInTz(new Date(h.at), tz);
+      if (!keySet.has(k)) return;
+      const t = h.entryType || "check";
+      if (t === "check") {
+        const bad = h.fans === false || h.compressor === false || h.temp < u.tmin || h.temp > u.tmax;
+        if (!(k in checkedDays) || new Date(h.at) >= new Date(checkedDays[k].at)) checkedDays[k] = { at: h.at, bad };
+      } else if (t === "off") offDays.add(k);
+    });
+    dayKeys.forEach((k) => {
+      if (k < firstSeen) return;
+      if (offDays.has(k)) return;
+      expected++;
+      if (checkedDays[k]) {
+        checked++;
+        if (checkedDays[k].bad) outOfRange++;
+      }
+    });
+  });
+
+  return {
+    days,
+    expected,
+    checked,
+    outOfRange,
+    checkedPct: expected ? Math.round((checked / expected) * 100) : null,
+    inRangePct: checked ? Math.round(((checked - outOfRange) / checked) * 100) : null,
+  };
+}
+
+function emailBody(siteKey, dateKey, snap, stats7, stats30, reportId) {
+  const checked = snap.checkedUnits.length;
+  const checkedPct = snap.openCount ? Math.round((checked / snap.openCount) * 100) : 0;
+  const inRangePct = checked ? Math.round(((checked - snap.flagged.length) / checked) * 100) : 0;
+  const L = [];
+
+  L.push(`REFRIGERATION DAILY REPORT — ${dateKey}`);
+  L.push(SITE_NAMES[siteKey] || siteKey.toUpperCase());
+  L.push("");
+  L.push(`${checkedPct}% checked  (${checked} of ${snap.openCount} open units)`);
+  L.push(`${inRangePct}% in range  (${snap.flagged.length} out of range)`);
+  L.push(`${snap.openCount} units open  ·  ${snap.closedCount} closed / out of service`);
+  L.push("");
+
+  const block = (title, rows, lineFn) => {
+    L.push(`${title.toUpperCase()} (${rows.length})`);
+    if (!rows.length) {
+      L.push("  none");
+    } else {
+      rows.forEach((r) => {
+        const where = r.location ? ` (${r.location})` : "";
+        const detail = lineFn(r);
+        L.push(`  • ${r.name}${where}${detail ? ` — ${detail}` : ""}`);
+      });
+    }
+    L.push("");
+  };
+
+  block("Temped", snap.checkedUnits, (r) =>
+    `${r.tempText}, target ${r.target}${r.by ? `, ${r.by}` : ""}${r.checks > 1 ? `, ${r.checks} checks` : ""}`);
+  block("Out of range", snap.flagged, (r) => r.reasons);
+  block("Not checked", snap.notChecked, (r) => `assigned to ${r.assignedTo}`);
+
+  L.push("TREND");
+  const statLine = (label, s) => {
+    if (!s || !s.expected) return;
+    L.push(`  ${label}: ${s.checkedPct}% checked (${s.checked} of ${s.expected} unit-days) · ` +
+      `${s.inRangePct == null ? "—" : s.inRangePct + "%"} in range · ${s.outOfRange} out of range`);
+  };
+  statLine("Last 7 days", stats7);
+  statLine("Last 30 days", stats30);
+  L.push("");
+
+  block("Closed / out of service", snap.closedUnits, (r) => r.note);
+
+  L.push(`Open this report (PDF download inside): ${APP_URL}?report=${reportId}`);
+  L.push("");
+  L.push("Sent automatically at 5:00 AM by the Refrigeration Tracker.");
+  return L.join("\n");
+}
+
+async function sendViaEmailJs(toEmail, subject, body, privateKey) {
+  const res = await fetch("https://api.emailjs.com/api/v1.0/email/send", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      service_id: EMAILJS_SERVICE_ID,
+      template_id: EMAILJS_TEMPLATE_ID,
+      user_id: EMAILJS_PUBLIC_KEY,
+      accessToken: privateKey,
+      template_params: { to_email: toEmail, subject, report_body: body, sent_by: "Refrigeration Tracker (5:00 AM)" },
+    }),
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`EmailJS ${res.status}: ${text.slice(0, 200)}`);
+  }
+}
+
+async function recipientsForSite(siteKey) {
+  const snap = await db.ref(`refrigeration/sites/${siteKey}/reportEmailTo`).get();
+  if (snap.exists()) {
+    const val = snap.val();
+    const list = Array.isArray(val) ? val : Object.values(val);
+    const emails = list
+      .map((x) => (typeof x === "string" ? x : x && x.email))
+      .filter((e) => e && String(e).includes("@"));
+    if (emails.length) return emails;
+  }
+  return DEFAULT_REPORT_EMAILS[siteKey] || [];
+}
+
+async function emailDailyReportForSite(siteKey, tz, privateKey) {
+  const to = await recipientsForSite(siteKey);
+  if (!to.length) return; // nobody configured for this site — nothing to send
+
+  const unitsSnap = await db.ref(`refrigeration/sites/${siteKey}/units`).get();
+  if (!unitsSnap.exists()) return;
+  const unitsObj = unitsSnap.val();
+  const units = Object.keys(unitsObj).map((id) => ({ id, ...unitsObj[id] }));
+
+  const dateKey = yesterdayKeyInTz(tz);
+  const snap = buildFullSnapshot(units, dateKey, tz);
+  const stats7 = buildPeriodStats(units, dateKey, 7, tz);
+  const stats30 = buildPeriodStats(units, dateKey, 30, tz);
+
+  // Attach the morning detail to the stored report so the deep link opens the
+  // same lists the email showed. If the 11:59 PM job never ran, write one now —
+  // better a report generated at 5 AM than a gap in the history.
+  const reportsRef = db.ref(`refrigeration/sites/${siteKey}/dailyReports`);
+  const reportsSnap = await reportsRef.get();
+  const all = reportsSnap.exists() ? reportsSnap.val() : {};
+  let reportId = Object.keys(all).find((k) => all[k] && all[k].date === dateKey);
+
+  const payload = {
+    date: dateKey,
+    totalUnits: snap.totalInService,
+    openCount: snap.openCount,
+    closedCount: snap.closedCount,
+    compliantCount: snap.compliant,
+    flaggedCount: snap.flagged.length,
+    notCheckedCount: snap.notChecked.length,
+    checkedUnits: snap.checkedUnits,
+    flaggedUnits: snap.flagged,
+    notCheckedUnits: snap.notChecked,
+    closedUnits: snap.closedUnits,
+    stats7,
+    stats30,
+  };
+
+  if (reportId) {
+    await reportsRef.child(reportId).update(payload);
+  } else {
+    reportId = uid();
+    await reportsRef.child(reportId).set({
+      id: reportId,
+      submittedBy: "System (Cloud Function, 5:00 AM)",
+      submittedAt: new Date().toISOString(),
+      auto: true,
+      ...payload,
+    });
+  }
+
+  const subject = `Refrigeration Daily Report — ${dateKey} — ${snap.flagged.length} out of range, ${snap.notChecked.length} not checked`;
+  const body = emailBody(siteKey, dateKey, snap, stats7, stats30, reportId);
+
+  const failures = [];
+  for (const addr of to) {
+    try {
+      await sendViaEmailJs(addr, subject, body, privateKey);
+      console.log(`[${siteKey}] 5 AM report for ${dateKey} emailed to ${addr}`);
+    } catch (err) {
+      console.error(`[${siteKey}] email to ${addr} failed:`, err && err.message);
+      failures.push(`${addr}: ${(err && err.message) || "send failed"}`);
+    }
+  }
+  await reportsRef.child(reportId).update({
+    emailedAt: new Date().toISOString(),
+    emailedTo: to.join(", "),
+    emailError: failures.length ? failures.join("; ") : null,
+  });
+}
+
+async function runEmailGroup(group, privateKey) {
+  for (const siteKey of group.sites) {
+    try {
+      await emailDailyReportForSite(siteKey, group.tz, privateKey);
+    } catch (err) {
+      console.error(`5 AM email failed for ${siteKey}:`, err);
+    }
+  }
+}
+
+// 5:00 AM America/New_York — PARF, KRF, GARF.
+exports.dailyReportEmailEastern = onSchedule(
+  { schedule: "0 5 * * *", timeZone: SITE_TIMEZONES.eastern.tz, secrets: [EMAILJS_PRIVATE_KEY] },
+  async () => {
+    await runEmailGroup(SITE_TIMEZONES.eastern, EMAILJS_PRIVATE_KEY.value());
+  }
+);
+
+// 5:00 AM America/Chicago — SRF.
+exports.dailyReportEmailCentral = onSchedule(
+  { schedule: "0 5 * * *", timeZone: SITE_TIMEZONES.central.tz, secrets: [EMAILJS_PRIVATE_KEY] },
+  async () => {
+    await runEmailGroup(SITE_TIMEZONES.central, EMAILJS_PRIVATE_KEY.value());
   }
 );
 
