@@ -285,9 +285,9 @@ exports.sendQueuedAlertSms = onScheduleAlerts(
 );
 
 // ============================================================================
-// 5:00 AM daily report email
+// 1:00 PM daily report email
 // ============================================================================
-// Emails yesterday's report to the F&B Director and GM first thing in the
+// Emails yesterday's report to the F&B Director and GM at 1:00 PM local.
 // morning. The email carries the numbers and the lists inline, plus a deep link
 // that opens that exact report in the app — where the PDF download button lives.
 // (EmailJS can't attach a file, so the PDF stays one tap away rather than
@@ -486,7 +486,7 @@ function emailBody(siteKey, dateKey, snap, stats7, stats30, reportId) {
 
   L.push(`Open this report (PDF download inside): ${APP_URL}?report=${reportId}`);
   L.push("");
-  L.push("Sent automatically at 5:00 AM by the Refrigeration Tracker.");
+  L.push("Sent automatically at 1:00 PM by the Refrigeration Tracker.");
   return L.join("\n");
 }
 
@@ -535,9 +535,9 @@ async function emailDailyReportForSite(siteKey, tz, privateKey) {
   const stats7 = buildPeriodStats(units, dateKey, 7, tz);
   const stats30 = buildPeriodStats(units, dateKey, 30, tz);
 
-  // Attach the morning detail to the stored report so the deep link opens the
+  // Attach the day's detail to the stored report so the deep link opens the
   // same lists the email showed. If the 11:59 PM job never ran, write one now —
-  // better a report generated at 5 AM than a gap in the history.
+  // better a report generated at 1 PM than a gap in the history.
   const reportsRef = db.ref(`refrigeration/sites/${siteKey}/dailyReports`);
   const reportsSnap = await reportsRef.get();
   const all = reportsSnap.exists() ? reportsSnap.val() : {};
@@ -565,7 +565,7 @@ async function emailDailyReportForSite(siteKey, tz, privateKey) {
     reportId = uid();
     await reportsRef.child(reportId).set({
       id: reportId,
-      submittedBy: "System (Cloud Function, 5:00 AM)",
+      submittedBy: "System (Cloud Function, 1:00 PM)",
       submittedAt: new Date().toISOString(),
       auto: true,
       ...payload,
@@ -579,7 +579,7 @@ async function emailDailyReportForSite(siteKey, tz, privateKey) {
   for (const addr of to) {
     try {
       await sendViaEmailJs(addr, subject, body, privateKey);
-      console.log(`[${siteKey}] 5 AM report for ${dateKey} emailed to ${addr}`);
+      console.log(`[${siteKey}] 1 PM report for ${dateKey} emailed to ${addr}`);
     } catch (err) {
       console.error(`[${siteKey}] email to ${addr} failed:`, err && err.message);
       failures.push(`${addr}: ${(err && err.message) || "send failed"}`);
@@ -597,22 +597,22 @@ async function runEmailGroup(group, privateKey) {
     try {
       await emailDailyReportForSite(siteKey, group.tz, privateKey);
     } catch (err) {
-      console.error(`5 AM email failed for ${siteKey}:`, err);
+      console.error(`1 PM email failed for ${siteKey}:`, err);
     }
   }
 }
 
-// 5:00 AM America/New_York — PARF, KRF, GARF.
+// 1:00 PM America/New_York — PARF, KRF, GARF.
 exports.dailyReportEmailEastern = onSchedule(
-  { schedule: "0 5 * * *", timeZone: SITE_TIMEZONES.eastern.tz, secrets: [EMAILJS_PRIVATE_KEY] },
+  { schedule: "0 13 * * *", timeZone: SITE_TIMEZONES.eastern.tz, secrets: [EMAILJS_PRIVATE_KEY] },
   async () => {
     await runEmailGroup(SITE_TIMEZONES.eastern, EMAILJS_PRIVATE_KEY.value());
   }
 );
 
-// 5:00 AM America/Chicago — SRF.
+// 1:00 PM America/Chicago — SRF.
 exports.dailyReportEmailCentral = onSchedule(
-  { schedule: "0 5 * * *", timeZone: SITE_TIMEZONES.central.tz, secrets: [EMAILJS_PRIVATE_KEY] },
+  { schedule: "0 13 * * *", timeZone: SITE_TIMEZONES.central.tz, secrets: [EMAILJS_PRIVATE_KEY] },
   async () => {
     await runEmailGroup(SITE_TIMEZONES.central, EMAILJS_PRIVATE_KEY.value());
   }
